@@ -9,8 +9,10 @@ use std::{
 };
 
 use actix_web::{
-    http::{header, StatusCode},
-    web, HttpRequest, HttpResponse,
+    body::BoxBody,
+    dev::{forward_ready, Service, ServiceRequest, ServiceResponse, Transform},
+    http::{header, Method, StatusCode},
+    web, Error, HttpRequest, HttpResponse,
 };
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
@@ -640,10 +642,88 @@ async fn chat(
     }
 }
 
+/// CORS for the customer routes. A customer's own web app calls these routes
+/// from a browser on another origin, so preflights are answered here and every
+/// response — refusals included — carries `Access-Control-Allow-Origin`, or
+/// the browser hides the response from the page. Authorization is the API key
+/// in `Authorization`, never a cookie, so any origin is allowed and
+/// credentials are never allowed back.
+pub struct Cors;
+
+fn preflight(req: &ServiceRequest) -> HttpResponse {
+    let requested = req
+        .headers()
+        .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty() && value.len() <= 256)
+        .unwrap_or("authorization, content-type");
+    HttpResponse::NoContent()
+        .insert_header((header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"))
+        .insert_header((header::ACCESS_CONTROL_ALLOW_METHODS, "POST, OPTIONS"))
+        .insert_header((header::ACCESS_CONTROL_ALLOW_HEADERS, requested))
+        .insert_header((header::ACCESS_CONTROL_MAX_AGE, "600"))
+        .finish()
+}
+
+impl<S, B> Transform<S, ServiceRequest> for Cors
+where
+    S: Service<ServiceRequest, Response = ServiceResponse<B>, Error = Error> + 'static,
+    B: actix_web::body::MessageBody + 'static,
+{
+    type Response = ServiceResponse<BoxBody>;
+    type Error = Error;
+    type Transform = CorsMiddleware<S>;
+    type InitError = ();
+    type Future = std::future::Ready<Result<Self::Transform, Self::InitError>>;
+
+    fn new_transform(&self, service: S) -> Self::Future {
+        std::future::ready(Ok(CorsMiddleware {
+            service: std::rc::Rc::new(service),
+        }))
+    }
+}
+
+pub struct CorsMiddleware<S> {
+    service: std::rc::Rc<S>,
+}
+
+impl<S, B> Service<ServiceRequest> for CorsMiddleware<S>
+where
+    S: Service<ServiceRequest, Response = ServiceResponse<B>, Error = Error> + 'static,
+    B: actix_web::body::MessageBody + 'static,
+{
+    type Response = ServiceResponse<BoxBody>;
+    type Error = Error;
+    type Future =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>>>>;
+
+    forward_ready!(service);
+
+    fn call(&self, req: ServiceRequest) -> Self::Future {
+        if req.method() == Method::OPTIONS {
+            let response = preflight(&req);
+            return Box::pin(async move { Ok(req.into_response(response)) });
+        }
+        let service = self.service.clone();
+        Box::pin(async move {
+            let mut response = service.call(req).await?;
+            response.headers_mut().insert(
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                header::HeaderValue::from_static("*"),
+            );
+            Ok(response.map_into_boxed_body())
+        })
+    }
+}
+
 pub fn routes(cfg: &mut web::ServiceConfig) {
     cfg.app_data(web::JsonConfig::default().limit(262_144))
-        .route("/v1/models/{model_id}/predict", web::post().to(predict))
-        .route("/v1/chat/completions", web::post().to(chat));
+        .service(
+            web::scope("/v1")
+                .wrap(Cors)
+                .route("/models/{model_id}/predict", web::post().to(predict))
+                .route("/chat/completions", web::post().to(chat)),
+        );
 }
 
 #[cfg(test)]
@@ -1123,5 +1203,99 @@ mod tests {
         assert!(gateway.ready().await);
         handle.stop(false).await;
         assert!(!gateway.ready().await);
+    }
+
+    #[actix_web::test]
+    async fn cors_preflight_is_answered_without_a_key() {
+        let (gateway, state, handle) = setup().await;
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(gateway))
+                .configure(routes),
+        )
+        .await;
+        for uri in ["/v1/models/model1/predict", "/v1/chat/completions"] {
+            let request = test::TestRequest::with_uri(uri)
+                .method(Method::OPTIONS)
+                .insert_header((header::ORIGIN, "https://shop.example"))
+                .insert_header((header::ACCESS_CONTROL_REQUEST_METHOD, "POST"))
+                .insert_header((
+                    header::ACCESS_CONTROL_REQUEST_HEADERS,
+                    "authorization,content-type",
+                ))
+                .to_request();
+            let response = test::call_service(&app, request).await;
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            let headers = response.headers();
+            assert_eq!(
+                headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+                "*"
+            );
+            assert!(headers
+                .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("POST"));
+            assert!(headers
+                .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("authorization"));
+            assert_eq!(headers.get(header::ACCESS_CONTROL_MAX_AGE).unwrap(), "600");
+            // The key travels in Authorization, not a cookie: never allow credentials.
+            assert!(headers
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .is_none());
+        }
+        // A preflight never reaches the authority or an engine.
+        assert_eq!(state.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(state.reserved.load(Ordering::SeqCst), 0);
+        handle.stop(false).await;
+    }
+
+    #[actix_web::test]
+    async fn cors_headers_are_on_real_and_refused_responses() {
+        let (gateway, _, handle) = setup().await;
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(gateway))
+                .configure(routes),
+        )
+        .await;
+        let request = test::TestRequest::post()
+            .uri("/v1/models/model1/predict")
+            .insert_header((header::ORIGIN, "https://shop.example"))
+            .insert_header((header::AUTHORIZATION, "Bearer ek_test_valid"))
+            .set_json(json!({"inputs": ["hello"]}))
+            .to_request();
+        let response = test::call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "*"
+        );
+        // A refused key: the browser must still be able to read the refusal,
+        // so the 401 carries the header too.
+        let request = test::TestRequest::post()
+            .uri("/v1/models/model1/predict")
+            .insert_header((header::ORIGIN, "https://shop.example"))
+            .insert_header((header::AUTHORIZATION, "Bearer ek_test_wrong"))
+            .set_json(json!({"inputs": ["hello"]}))
+            .to_request();
+        let response = test::call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "*"
+        );
+        handle.stop(false).await;
     }
 }
