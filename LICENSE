@@ -1,9 +1,8 @@
-Copyright (c) 2026 Piyush Garg, Vaibhav Parmar, Arvind Kushwaha and Prateek Sharma.
+Copyright (c) 2026 Ekido.
 All rights reserved.
 
 This repository is published so that it can be read. No license to use it is granted to anyone else.
-
-Without prior written permission from Piyush Garg, you may not:
+Without prior written permission from Ekido, you may not:
 
   - copy, reproduce or redistribute this software, or any part of it;
   - modify it, or create works based on it;
@@ -13,10 +12,13 @@ Without prior written permission from Piyush Garg, you may not:
 Viewing this repository on GitHub, and forking it on GitHub, are allowed only as far as the GitHub Terms of
 Service require for public repositories. A fork grants no other right.
 
+Libraries, fonts, icons and other material from third parties belong to their owners and keep their own
+licenses.
+
 Versions published earlier under the MIT License (v0.1.0 and before) remain available under the terms they
 were published with. This notice applies to everything published after it.
 
-To ask for permission, contact Piyush Garg through GitHub (https://github.com/piyushgargog).
+To ask for permission, contact Ekido through GitHub (https://github.com/ekido-ai).
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
 TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
