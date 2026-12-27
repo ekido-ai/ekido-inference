@@ -9,6 +9,19 @@ use serde::Serialize;
 
 pub const REQUEST_ID: &str = "x-request-id";
 
+tokio::task_local! {
+    static CURRENT: String;
+}
+
+/// Adds the ID of the request being answered to a call to the Platform, so its log shows the same ID.
+/// Not for engines or anyone else.
+pub fn with_request_id(call: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    match CURRENT.try_with(Clone::clone) {
+        Ok(id) => call.header(REQUEST_ID, id),
+        Err(_) => call,
+    }
+}
+
 #[derive(Serialize)]
 struct Health {
     ok: bool,
@@ -91,7 +104,9 @@ where
         let path = req.path().to_owned();
         let service = self.service.clone();
         Box::pin(async move {
-            let mut response = service.call(req).await?;
+            let mut response = CURRENT
+                .scope(id.clone(), async move { service.call(req).await })
+                .await?;
             tracing::info!(request_id = %id, %path, status = response.status().as_u16(), "request");
             if let Ok(value) = HeaderValue::from_str(&id) {
                 response
