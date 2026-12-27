@@ -1,5 +1,5 @@
 //! Customer inference routes. Authorization and usage are owned by Platform;
-//! only numeric loopback origins are accepted for the authority and model engines.
+//! authority and engine origins require numeric loopback or an explicitly allowed host.
 use std::{
     collections::{hash_map::RandomState, HashMap},
     hash::BuildHasher,
@@ -50,6 +50,7 @@ impl KeyLimits {
 
 struct Config {
     authority: Url,
+    allowed_hosts: Vec<String>,
     token: String,
     client: Client,
 }
@@ -95,7 +96,12 @@ struct Completed {
 impl Gateway {
     pub fn from_env() -> Self {
         let config = (|| {
-            let authority = loopback_origin(&std::env::var("EKIDO_INFERENCE_AUTHORITY_URL").ok()?)?;
+            let hosts = std::env::var_os("EKIDO_INFERENCE_ALLOWED_HOSTS").unwrap_or_default();
+            let allowed_hosts = parse_hosts(hosts.to_str()?)?;
+            let authority = allowed_origin(
+                &std::env::var("EKIDO_INFERENCE_AUTHORITY_URL").ok()?,
+                &allowed_hosts,
+            )?;
             let token = std::env::var("EKIDO_INFERENCE_INTERNAL_TOKEN").ok()?;
             if token.len() < 32 || !token.is_ascii() || token.bytes().any(|b| b.is_ascii_control())
             {
@@ -110,6 +116,7 @@ impl Gateway {
                 .ok()?;
             Some(Config {
                 authority,
+                allowed_hosts,
                 token,
                 client,
             })
@@ -149,7 +156,10 @@ impl Gateway {
         };
         // Bound both the number and total time spent on health checks.
         for engine in engines.iter().take(4) {
-            let Some(origin) = engine.as_str().and_then(loopback_origin) else {
+            let Some(origin) = engine
+                .as_str()
+                .and_then(|s| allowed_origin(s, &cfg.allowed_hosts))
+            else {
                 continue;
             };
             let Ok(url) = origin.join("/health") else {
@@ -177,16 +187,51 @@ impl Gateway {
     }
 }
 
-fn loopback_origin(value: &str) -> Option<Url> {
+fn parse_hosts(value: &str) -> Option<Vec<String>> {
+    if value.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut hosts = Vec::new();
+    for host in value.split(',').map(str::trim) {
+        if host.len() > 253
+            || host.split('.').any(|label| {
+                label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            })
+        {
+            return None;
+        }
+        // URL parsing also recognizes abbreviated, hexadecimal and octal IP literals.
+        let url = Url::parse(&format!("http://{host}")).ok()?;
+        if url.domain()? != host {
+            return None;
+        }
+        hosts.push(host.to_owned());
+    }
+    Some(hosts)
+}
+
+fn allowed_origin(value: &str, allowed_hosts: &[String]) -> Option<Url> {
     let parsed = Url::parse(value).ok()?;
-    let host: IpAddr = parsed
-        .host_str()?
+    let host = parsed.host_str()?;
+    let loopback = host
         .trim_start_matches('[')
         .trim_end_matches(']')
-        .parse()
-        .ok()?;
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback());
+    // Compare the original spelling too: URL parsing normalizes case, escapes and dot segments.
+    if !loopback
+        && (!allowed_hosts.iter().any(|name| name == host)
+            || value.strip_suffix('/').unwrap_or(value) != parsed.as_str().trim_end_matches('/'))
+    {
+        return None;
+    }
     if parsed.scheme() != "http"
-        || !host.is_loopback()
         || parsed.port().is_none()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
@@ -309,7 +354,7 @@ async fn reserve(cfg: &Config, key: &str, model: &str) -> Result<Reservation, Bo
         )
     })?;
     if uuid::Uuid::parse_str(&result.reservation_id).is_err()
-        || loopback_origin(&result.engine_url).is_none()
+        || allowed_origin(&result.engine_url, &cfg.allowed_hosts).is_none()
         || result.engine_model.is_empty()
         || result.engine_model.len() > 200
     {
@@ -407,7 +452,7 @@ async fn generate(
     max_tokens: u32,
     temperature: f64,
 ) -> Result<(String, u64, u64, Option<String>), ()> {
-    let url = loopback_origin(&reservation.engine_url)
+    let url = allowed_origin(&reservation.engine_url, &cfg.allowed_hosts)
         .ok_or(())?
         .join("/v1/chat/completions")
         .map_err(|_| ())?;
@@ -896,7 +941,8 @@ mod tests {
         let handle = server.handle();
         actix_web::rt::spawn(server);
         let config = Config {
-            authority: loopback_origin(&format!("http://{addr}")).unwrap(),
+            authority: allowed_origin(&format!("http://{addr}"), &[]).unwrap(),
+            allowed_hosts: Vec::new(),
             token: "internal-test-token-12345678901234567890".into(),
             client: Client::builder()
                 .no_proxy()
@@ -994,16 +1040,57 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn only_numeric_loopback_origins_are_allowed() {
-        assert!(loopback_origin("http://127.0.0.1:9000").is_some());
-        assert!(loopback_origin("http://[::1]:9000").is_some());
+    async fn default_origins_are_numeric_loopback_only() {
+        assert!(allowed_origin("http://127.0.0.1:9000", &[]).is_some());
+        assert!(allowed_origin("http://[::1]:9000", &[]).is_some());
         for url in [
             "http://example.com:9000",
             "http://127.0.0.1:9000/path",
             "https://127.0.0.1:9000",
             "http://user@127.0.0.1:9000",
         ] {
-            assert!(loopback_origin(url).is_none());
+            assert!(allowed_origin(url, &[]).is_none());
+        }
+    }
+
+    #[actix_web::test]
+    async fn named_origins_require_an_exact_match() {
+        let hosts = parse_hosts("ekido-platform, engine.svc").unwrap();
+        assert!(allowed_origin("http://ekido-platform:8010", &hosts).is_some());
+        assert!(allowed_origin("http://engine.svc:9000/", &hosts).is_some());
+        for url in [
+            "http://other:8010",
+            "http://ekido-platform.evil.com:8010",
+            "http://evil-ekido-platform:8010",
+            "http://192.0.2.1:8010",
+            "http://[2001:db8::1]:8010",
+            "http://user@ekido-platform:8010",
+            "http://@ekido-platform:8010",
+            "http://ekido-platform:8010/path",
+            "http://ekido-platform:8010/..",
+            "http://Ekido-platform:8010",
+            "http://ekido-platform.:8010",
+            "http://ekido-platform",
+            "https://ekido-platform:8010",
+            "http://ekido-platform:8010?",
+            "http://ekido-platform:8010#fragment",
+        ] {
+            assert!(allowed_origin(url, &hosts).is_none(), "{url}");
+        }
+        assert!(parse_hosts("").unwrap().is_empty());
+        for bad in [
+            "*.svc",
+            "host:80",
+            "Host",
+            "host.",
+            "192.0.2.1",
+            "::1",
+            "127.1",
+            "0x7f000001",
+            "",
+            "-host",
+        ] {
+            assert!(parse_hosts(&format!("ok,{bad}")).is_none(), "{bad}");
         }
     }
 

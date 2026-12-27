@@ -24,7 +24,8 @@ cargo run --locked
 
 Without authority settings, `/healthz` returns 200 and `/readyz` returns 503. To enable routes, set:
 
-- `EKIDO_INFERENCE_AUTHORITY_URL`: numeric loopback HTTP origin for Platform (for example `http://127.0.0.1:8010`).
+- `EKIDO_INFERENCE_AUTHORITY_URL`: HTTP origin for Platform with an explicit port (for example `http://127.0.0.1:8010`).
+- `EKIDO_INFERENCE_ALLOWED_HOSTS` accepts comma-separated exact lowercase DNS names for Platform and engines (no ports or wildcards). Empty allows only numeric loopback.
 - `EKIDO_INFERENCE_INTERNAL_TOKEN`: the same operator-managed secret set in Platform (at least 32 ASCII non-control characters). Do not commit it or expose it to customers.
 - `EKIDO_INFERENCE_ADDR` (optional): bind address, default `127.0.0.1:8020`.
 
