@@ -55,6 +55,13 @@ struct Config {
     client: Client,
 }
 
+impl Config {
+    /// A call to the Platform: our token, and the ID of the request being answered.
+    fn platform(&self, call: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        crate::http::with_request_id(call.header("X-Ekido-Inference-Token", &self.token))
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Message {
@@ -136,9 +143,7 @@ impl Gateway {
             return false;
         };
         let Ok(response) = cfg
-            .client
-            .get(url)
-            .header("X-Ekido-Inference-Token", &cfg.token)
+            .platform(cfg.client.get(url))
             .timeout(Duration::from_secs(2))
             .send()
             .await
@@ -300,9 +305,7 @@ async fn reserve(cfg: &Config, key: &str, model: &str) -> Result<Reservation, Bo
             )
         })?;
     let response = cfg
-        .client
-        .post(url)
-        .header("X-Ekido-Inference-Token", &cfg.token)
+        .platform(cfg.client.post(url))
         .json(&json!({"api_key": key, "model_id": model}))
         .send()
         .await
@@ -382,9 +385,7 @@ async fn finalize(
         return false;
     };
     match cfg
-        .client
-        .post(url)
-        .header("X-Ekido-Inference-Token", &cfg.token)
+        .platform(cfg.client.post(url))
         .json(
             &json!({"status": if ok { "ok" } else { "error" }, "input_tokens": input,
                       "output_tokens": output, "latency_ms": elapsed.min(i32::MAX as u64)}),
@@ -430,9 +431,7 @@ async fn finalize_batch(
     // response or server error, without re-running any model generation.
     for _ in 0..2 {
         match cfg
-            .client
-            .post(url.clone())
-            .header("X-Ekido-Inference-Token", &cfg.token)
+            .platform(cfg.client.post(url.clone()))
             .json(&json!({"items": items}))
             .send()
             .await
@@ -790,6 +789,7 @@ mod tests {
         error_with_tokens: AtomicBool,
         batch_calls: AtomicUsize,
         batch_failures: AtomicUsize,
+        request_ids: std::sync::Mutex<Vec<(String, Option<String>)>>,
     }
 
     async fn mock_reserve(
@@ -918,6 +918,7 @@ mod tests {
             error_with_tokens: AtomicBool::new(false),
             batch_calls: AtomicUsize::new(0),
             batch_failures: AtomicUsize::new(0),
+            request_ids: Default::default(),
         });
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
@@ -925,6 +926,17 @@ mod tests {
         let server = HttpServer::new(move || {
             App::new()
                 .app_data(web::Data::new(app_state.clone()))
+                .wrap_fn({
+                    let state = app_state.clone();
+                    move |req, service| {
+                        let id = req.headers().get(crate::http::REQUEST_ID);
+                        state.request_ids.lock().unwrap().push((
+                            req.path().to_owned(),
+                            id.map(|v| v.to_str().unwrap().to_owned()),
+                        ));
+                        actix_web::dev::Service::call(service, req)
+                    }
+                })
                 .route("/internal/inference/reserve", web::post().to(mock_reserve))
                 .route("/internal/inference/ready", web::get().to(mock_ready))
                 .route("/internal/inference/usage/{id}", web::post().to(mock_usage))
@@ -1004,6 +1016,59 @@ mod tests {
         assert_eq!(body["choices"][0]["message"]["content"], "answer");
         assert_eq!(body["choices"][0]["finish_reason"], "length");
         assert_eq!(body["usage"]["total_tokens"], 5);
+        handle.stop(false).await;
+    }
+
+    #[actix_web::test]
+    async fn the_request_id_goes_to_the_platform_but_not_to_the_engine() {
+        let (gateway, state, handle) = setup().await;
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(gateway))
+                .wrap(crate::http::RequestId)
+                .configure(routes),
+        )
+        .await;
+        let call = |id: &'static str| {
+            test::TestRequest::post()
+                .uri("/v1/models/model1/predict")
+                .insert_header((header::AUTHORIZATION, "Bearer ek_test_valid"))
+                .insert_header((crate::http::REQUEST_ID, id))
+                .set_json(json!({"inputs": ["one"]}))
+                .to_request()
+        };
+        // Two at the same time: each must keep its own ID.
+        let (first, second) = tokio::join!(
+            test::call_service(&app, call("trace-1")),
+            test::call_service(&app, call("trace-2"))
+        );
+        for (response, id) in [(first, "trace-1"), (second, "trace-2")] {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers().get(crate::http::REQUEST_ID).unwrap(), id);
+        }
+        // A failed usage report is cancelled one by one: those calls carry the ID too.
+        state.fail_usage.store(true, Ordering::SeqCst);
+        let response = test::call_service(&app, call("trace-3")).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let seen = state.request_ids.lock().unwrap().clone();
+        let calls = |path: &str, id: &str| {
+            seen.iter()
+                .filter(|(p, i)| p.starts_with(path) && i.as_deref() == Some(id))
+                .count()
+        };
+        for id in ["trace-1", "trace-2", "trace-3"] {
+            assert_eq!(calls("/internal/inference/reserve", id), 1);
+            assert!(calls("/internal/inference/usage", id) >= 1);
+        }
+        let engine: Vec<_> = seen
+            .iter()
+            .filter(|(path, _)| path == "/v1/chat/completions")
+            .collect();
+        assert_eq!(engine.len(), 3);
+        assert!(engine.iter().all(|(_, id)| id.is_none()));
+        assert!(seen
+            .iter()
+            .all(|(path, id)| path == "/v1/chat/completions" || id.is_some()));
         handle.stop(false).await;
     }
 
