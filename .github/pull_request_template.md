@@ -20,7 +20,7 @@ Never paste keys, secrets, .env contents or wallet keys, including in screenshot
 <!-- Your AI agent's review of this diff, and what you changed because of it. -->
 
 ## Screenshots
-<!-- For anything visible: screenshots or a recording, plus the staging URL. "None: no visible change" otherwise. -->
+<!-- For anything visible: screenshots or a recording, plus the page's address. "None: no visible change" otherwise. -->
 
 ## What I didn't run
 <!-- Anything you could not test, and why. -->
