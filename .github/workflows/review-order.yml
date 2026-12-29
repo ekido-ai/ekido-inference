@@ -1,0 +1,16 @@
+name: Review order
+
+# The team reviews first, then Piyush. Defined once in ekido-core.
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review-order:
+    uses: ekido-ai/ekido-core/.github/workflows/review-order.yml@292ceaebec7f3f751f66ba527c559bb1c050ecb5
