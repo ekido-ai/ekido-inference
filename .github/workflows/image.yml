@@ -11,7 +11,7 @@ permissions:
 jobs:
   smoke:
     if: github.event_name == 'pull_request'
-    uses: ekido-ai/ekido-core/.github/workflows/image.yml@main
+    uses: ekido-ai/ekido-core/.github/workflows/image.yml@3772276c7ee6b2c02597425b377e7ad9ca979a0a
 
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -20,4 +20,4 @@ jobs:
       packages: write
       id-token: write
       attestations: write
-    uses: ekido-ai/ekido-core/.github/workflows/image.yml@main
+    uses: ekido-ai/ekido-core/.github/workflows/image.yml@3772276c7ee6b2c02597425b377e7ad9ca979a0a

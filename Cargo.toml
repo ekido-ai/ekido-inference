@@ -8,7 +8,8 @@ license-file = "../../LICENSE"
 publish = false
 
 [dependencies]
-actix-web = "4.9"
+# Only what we use: keys travel in Authorization, so there is no cookie support to carry.
+actix-web = { version = "4.9", default-features = false, features = ["macros"] }
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

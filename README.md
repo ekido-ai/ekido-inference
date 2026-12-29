@@ -1,37 +1,57 @@
+<img src="https://raw.githubusercontent.com/ekido-ai/.github/main/profile/banner.svg" alt="Ekido: train on spare GPUs, pay only for what works" width="100%">
+
 # ekido-inference
 
-## What it is
+**Serves finished models behind API keys, with limits per key. Written in Rust on top of llama.cpp.**
 
-Rust (`actix-web`) service that serves customers' finished models behind scoped API keys. It listens on `127.0.0.1:8020` by default (`EKIDO_INFERENCE_ADDR`) and forwards requests to local `llama.cpp` HTTP engines.
+[![CI](https://github.com/ekido-ai/ekido-inference/actions/workflows/ci.yml/badge.svg)](https://github.com/ekido-ai/ekido-inference/actions/workflows/ci.yml)
+![Licence](https://img.shields.io/badge/licence-all%20rights%20reserved-131E29)
+![Language](https://img.shields.io/badge/language-Rust-FE5000)
 
-- `POST /v1/models/{model_id}/predict` accepts up to 32 inputs (each up to 8,000 bytes).
-- `POST /v1/chat/completions` supports non-streaming chat.
-- `GET /healthz` reports process liveness. `GET /readyz` succeeds only when the authority is configured and reports at least one healthy local engine.
+Status: prototype. Serving is non-streaming and backed by test-mode accounts in `ekido-platform`.
 
-Each router holds at most 8 concurrent requests total and 2 per API key. Request and response text are not logged. Streaming and automatic billing reconciliation are not implemented.
+## What it does
 
-## How it fits with the other repos
+- Exposes `POST /v1/models/{model_id}/predict` (batch inputs) and `POST /v1/chat/completions` (non-streaming).
+- Exposes `GET /healthz` for liveness and `GET /readyz` for readiness (requires authority configuration and a healthy local engine).
+- Authorizes keys, reserves rate limits, and records batch usage through `ekido-platform`.
+- Avoids logging request and response text.
+- Listens on `127.0.0.1:8020` by default.
 
-- [ekido-platform](https://github.com/ekido-ai/ekido-platform) (Python, port 8010) is the inference authority: it checks key ownership, reserves rate limits, and records batch usage in one transaction.
-- [ekido-core](https://github.com/ekido-ai/ekido-core) holds the shared library, API contract, design docs, and evidence.
-- [ekido-infra](https://github.com/ekido-ai/ekido-infra) routes `/sepolia/v1/chat/completions` and `/sepolia/v1/models/*/predict` to port 8020 via Caddy and manages the server unit and deployment.
+## How it fits in Ekido
 
-## How to run it on your own computer
+```mermaid
+flowchart LR
+  web[ekido-web] --> platform[ekido-platform]
+  platform --> coord[ekido-coordinator]
+  workers[ekido-workers] <--> coord
+  coord --> contracts[ekido-contracts]
+  coord --> core[ekido-core]
+  inference[ekido-inference] --> platform
+  infra[ekido-infra] -.-> coord
+  style inference fill:#FE5000,stroke:#131E29,color:#FFFFFF
+```
+
+| Repository | Role |
+| --- | --- |
+| [ekido-core](https://github.com/ekido-ai/ekido-core) | Shared Python library, API specs, schemas, and experiment records |
+| [ekido-platform](https://github.com/ekido-ai/ekido-platform) | Accounts, teams, API keys, quotes, and test-mode payments (Python) |
+| [ekido-coordinator](https://github.com/ekido-ai/ekido-coordinator) | Job scheduling, recovery, checkpoints, and settlement (Python) |
+| [ekido-workers](https://github.com/ekido-ai/ekido-workers) | Provider agent, training runtime, verifier, and provider kit (Python) |
+| [ekido-contracts](https://github.com/ekido-ai/ekido-contracts) | Escrow, provider registry, and proof anchor contracts (Solidity) |
+| [ekido-web](https://github.com/ekido-ai/ekido-web) | Web app and in-browser PII remover (TypeScript, Rust/Wasm) |
+| [ekido-infra](https://github.com/ekido-ai/ekido-infra) | Deployment configs, end-to-end tests, and operations runbook |
+| [.github](https://github.com/ekido-ai/.github) | Organisation profile |
+
+## Quick start
 
 ```bash
 cargo run --locked
 ```
 
-Without authority settings, `/healthz` returns 200 and `/readyz` returns 503. To enable routes, set:
+Without authority settings, `/healthz` returns `200` and `/readyz` returns `503`. Set the variables under Configuration to enable model routes.
 
-- `EKIDO_INFERENCE_AUTHORITY_URL`: HTTP origin for Platform with an explicit port (for example `http://127.0.0.1:8010`).
-- `EKIDO_INFERENCE_ALLOWED_HOSTS` accepts comma-separated exact lowercase DNS names for Platform and engines (no ports or wildcards). Empty allows only numeric loopback.
-- `EKIDO_INFERENCE_INTERNAL_TOKEN`: the same operator-managed secret set in Platform (at least 32 ASCII non-control characters). Do not commit it or expose it to customers.
-- `EKIDO_INFERENCE_ADDR` (optional): bind address, default `127.0.0.1:8020`.
-
-If any reservation or generation in a batch fails, earlier reservations are cancelled or finalized as errors with no partial output. After all generations succeed, the router sends one idempotent batch usage request to Platform and retries once on an ambiguous failure. A router crash or failed usage write can leave pending reservations that need reconciliation; a lost response after commit can still return an error even though usage was recorded.
-
-## How to test it
+## Tests
 
 Matches `.github/workflows/ci.yml`:
 
@@ -41,16 +61,29 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-## How it is built and deployed
+## Layout
 
-- `Dockerfile` builds a static-layout release binary on `rust:1.95-bookworm` and runs it in `debian:12-slim` on `0.0.0.0:8020` as UID `10001`.
-- Pull requests run a smoke build. Pushes to `main` build, test and publish `ghcr.io/ekido-ai/ekido-inference:<full-commit-sha>` via `.github/workflows/image.yml`.
-- **Live is not on Kubernetes yet.** The live server at `https://ekido.xyz` runs systemd services (`ekido-inference`), built from source by `ekido-infra/server/ops/ekido-autodeploy.sh` from the exact commit in `ekido-infra/deploy.live.json`. A merge to `main` does not reach live; use `python tools/promote.py` in `ekido-infra` to prepare a promotion pull request, and revert it to roll back. `ekido-infra/k8s` holds the Kubernetes manifests.
+| Path | Contents |
+| --- | --- |
+| `src/` | Rust router, authority client, engine forwarding, and tests |
+| `Cargo.toml` / `Cargo.lock` | Crate manifest and locked dependencies |
+| `Dockerfile` | Container build running on port `8020` |
 
-## Where to read more
+## Configuration
 
-- [ekido-core](https://github.com/ekido-ai/ekido-core): architecture, system design, security, and evidence.
-- [ekido-infra/RUNBOOK.md](https://github.com/ekido-ai/ekido-infra/blob/main/RUNBOOK.md): gateway setup and publishing finished models.
-- [ekido-infra/k8s/README.md](https://github.com/ekido-ai/ekido-infra/blob/main/k8s/README.md): Kubernetes manifests and open items.
+| Variable | Purpose |
+| --- | --- |
+| `EKIDO_INFERENCE_ADDR` | Bind address (default `127.0.0.1:8020`) |
+| `EKIDO_INFERENCE_AUTHORITY_URL` | HTTP origin for `ekido-platform` with explicit port |
+| `EKIDO_INFERENCE_ALLOWED_HOSTS` | Comma-separated lowercase DNS names allowed for platform and engines (empty allows numeric loopback) |
+| `EKIDO_INFERENCE_INTERNAL_TOKEN` | Shared operator secret matching `ekido-platform` (never commit) |
 
-Every change is a squash-merged pull request using the PR template; the **Gate** check enforces it. Test networks only (Base Sepolia, Razorpay test mode). Licence: all rights reserved (see [LICENSE](LICENSE)).
+## Contributing
+
+Open a pull request using `.github/pull_request_template.md`. The Gate workflow checks pull request reports before merge.
+
+Merging to `main` builds `ghcr.io/ekido-ai/ekido-inference` and does not deploy to live. Promotions are managed in [ekido-infra](https://github.com/ekido-ai/ekido-infra).
+
+## Licence
+
+All rights reserved. See [`LICENSE`](LICENSE).

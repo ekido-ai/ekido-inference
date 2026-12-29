@@ -11,4 +11,4 @@ permissions:
 
 jobs:
   gate:
-    uses: ekido-ai/ekido-core/.github/workflows/gate.yml@main
+    uses: ekido-ai/ekido-core/.github/workflows/gate.yml@3772276c7ee6b2c02597425b377e7ad9ca979a0a
